@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import styled from 'styled-components';
 import InputLabel from '@mui/material/InputLabel';
 import Select from '@mui/material/Select';
@@ -6,6 +6,7 @@ import MenuItem from '@mui/material/MenuItem';
 import TextField from '@mui/material/TextField';
 import Grid from '@mui/material/Grid';
 import { colors } from '../../config';
+import useTurnstile from '../../hooks/useTurnstile';
 
 const ContactFormContainer = styled.form`
     &.locked{
@@ -88,16 +89,28 @@ const SuccessMessage = styled.div`
 
 `
 
+const ErrorMessage = styled(SuccessMessage)`
+    background:${colors.red};
+`
+
+const TurnstileContainer = styled.div`
+    display:flex;
+    justify-content:flex-end;
+    @media (max-width: 960px) {
+        justify-content:center;
+    }
+`
+
 export default function ContactForm(){
 
-    const googleFormUrl = `${process.env.REACT_APP_EMAIL_FORM_URL}`
-    const slackFormUrl = `${process.env.REACT_APP_SLACK_FORM_SUBMISSION_URL}`
+    const turnstileContainerRef = useRef(null)
+    const getTurnstileToken = useTurnstile(turnstileContainerRef, 'contact')
 
     const [formData, setFormData] = useState({
         'Category': 'General',
         'Contact_Name': '',
         'Contact_Email': '',
-        'Contact_Phone': '_',
+        'Contact_Phone': '',
         'Message': ''
     })
 
@@ -109,14 +122,7 @@ export default function ContactForm(){
 
     const [isSubmitting, setIsSubmitting] = useState(false)
     const [submitted, setSubmitted] = useState(false)
-
-    const generateURL = async (data, googleFormUrl) => {
-        let returnURL = `${googleFormUrl}?Date=${encodeURIComponent(new Date().toISOString().slice(0,10))}`
-        for (const property in data){
-            returnURL += `&${encodeURIComponent(property)}=${encodeURIComponent(data[property])}`
-        }
-        return returnURL
-    }
+    const [submitError, setSubmitError] = useState('')
 
     const handleSubmit = async (e) => {
         e.preventDefault();
@@ -126,37 +132,53 @@ export default function ContactForm(){
             if (formData.Message === '') setFormErrors(prev => ({...prev, 'Message':true}))
         } else {
             setIsSubmitting(true)
+            setSubmitError('')
+            setSubmitted(false)
             setFormErrors({
                 'Contact_Name': false,
                 'Contact_Email': false,
                 'Message': false})
 
-            const gSheetURL = await generateURL(formData, googleFormUrl);
-            await fetch(gSheetURL, { method: 'GET' });
+            try {
+                // Get a Cloudflare Turnstile token; the Netlify Function verifies it and
+                // then forwards the message to the Google Sheet and Slack.
+                let turnstileToken
+                try {
+                    turnstileToken = await getTurnstileToken()
+                } catch (err) {
+                    console.error(err)
+                    throw new Error('Could not verify you are human. Please disable any blockers for challenges.cloudflare.com and try again.')
+                }
+                const response = await fetch('/.netlify/functions/contact', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ...formData, turnstileToken, pageUrl: window.location.href })
+                })
+                if (!response.ok) {
+                    const { error } = await response.json().catch(() => ({}))
+                    throw new Error(error || 'Could not send your message. Please try again later.')
+                }
 
-            let slackText = `Submission from ${window.location.href}`
-            slackText += `\n*Name:* ${formData.Contact_Name}`
-            slackText += `\n*Email:* ${formData.Contact_Email}`
-            slackText += `\n*Phone:* ${formData.Contact_Phone}`
-            slackText += `\n*Message Category:* ${formData.Category}`
-            slackText += `\n---\n${formData.Message}`
-            await fetch(slackFormUrl, {
-                headers: {
-                    'Content-Type': 'application/x-www-form-urlencoded'
-                },
-                method: 'POST',
-                body: JSON.stringify({text: slackText})
-            });
-
-            setIsSubmitting(false)
-            setSubmitted(true)
+                setFormData({
+                    'Category': 'General',
+                    'Contact_Name': '',
+                    'Contact_Email': '',
+                    'Contact_Phone': '',
+                    'Message': ''
+                })
+                setSubmitted(true)
+            } catch (err) {
+                console.error(err)
+                setSubmitError(err.message || 'Could not send your message. Please try again later.')
+            } finally {
+                setIsSubmitting(false)
+            }
         }
 
     }
 
     const handleChange = (e) => setFormData(prev => ({...prev, [e.target.name]: e.target.value}))
     const handleSelect = (e) => setFormData(prev => ({...prev, 'Category': e.target.value}))
-    let netlifyAttrs = {'name': 'contact', 'data-netlify': 'true'}
     return <>
         {submitted &&
             <SuccessMessage>
@@ -166,7 +188,13 @@ export default function ContactForm(){
                 <button onClick={() => setSubmitted(false)}>×</button>
             </SuccessMessage>
         }
-        <ContactFormContainer {...netlifyAttrs} className={isSubmitting ? 'locked' : ''} onSubmit={handleSubmit}>
+        {submitError &&
+            <ErrorMessage role="alert">
+                <p>{submitError}</p>
+                <button onClick={() => setSubmitError('')}>×</button>
+            </ErrorMessage>
+        }
+        <ContactFormContainer name="contact" className={isSubmitting ? 'locked' : ''} onSubmit={handleSubmit}>
             <h2>Send us a message</h2>
             <Grid container spacing={3}>
                 <Grid item xs={12} md={4}>
@@ -193,6 +221,7 @@ export default function ContactForm(){
                             required
                             id="Contact_Name"
                             name="Contact_Name"
+                            value={formData['Contact_Name']}
                             label="Name (Required)"
                             placeholder="Your Name"
                             onChange={handleChange}
@@ -207,6 +236,7 @@ export default function ContactForm(){
                             id="Contact_Email"
                             type="email"
                             name="Contact_Email"
+                            value={formData['Contact_Email']}
                             label="Email (Required)"
                             placeholder="greetings@you.com"
                             onChange={handleChange}
@@ -216,7 +246,7 @@ export default function ContactForm(){
                     </InputBlock>
 
                     <InputBlock>
-                        <TextField label="Phone (Optional)" id="Contact_Phone" type="tel" name="Contact_Phone" placeholder="111-876-5309" onChange={handleChange} />
+                        <TextField label="Phone (Optional)" id="Contact_Phone" type="tel" name="Contact_Phone" placeholder="111-876-5309" value={formData['Contact_Phone']} onChange={handleChange} />
                     </InputBlock>
                 </Grid>
                 <Grid item xs={12} md={8}>
@@ -229,11 +259,14 @@ export default function ContactForm(){
                             placeholder="Your message..."
                             variant="outlined"
                             name="Message"
+                            value={formData['Message']}
                             onChange={handleChange}
                             error={formErrors['Message']}
                             helperText={formErrors['Message'] && 'Please enter a message'}
                             />
                     </InputBlock>
+                    {/* Cloudflare Turnstile: hidden unless the visitor needs to complete a challenge */}
+                    <TurnstileContainer ref={turnstileContainerRef} />
                     <InputBlock>
                         <button type="submit" id="submit-form">Submit</button>
                     </InputBlock>
